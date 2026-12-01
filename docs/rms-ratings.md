@@ -253,6 +253,12 @@ Purpose:
 - Provides a traceable intermediate layer between extraction events and final ratings
 - Supports deterministic aggregation and replay/recalculation workflows
 
+Retention:
+
+- Aggregation reads **only** `update_status = '0'` (pending) rows. Once a row is processed it is flipped to `'1'` and never read again, so processed rows serve only as a manual audit/forensic trail.
+- `python main.py purge-values` deletes processed rows outside a rolling window (`risk_rating.values_retention_days`, default **180 days**) in bounded batches, then runs `VACUUM (ANALYZE)`. It runs nightly from `off_peak_package` and never touches pending rows.
+- The one-off shrink of the pre-existing backlog is `database/migrations/purge_risk_ratings_values_180d.sql` (table rebuild + swap keeping 180 days).
+
 #### Configuration materialization tables
 
 #### `rms_risk_point_distribution`
@@ -682,6 +688,7 @@ The service records both application logs and structured processing metadata.
   - tracks clean-cusdec instances already consumed for decrease logic.
 - `rms_risk_ratings_values`
   - stores pending/processed delta entries with `update_status`, giving a replayable ledger between extraction and final aggregate ratings.
+  - processed entries are retained for a rolling 180 days (`risk_rating.values_retention_days`) and pruned nightly by `python main.py purge-values`; pending entries are never pruned.
 
 Audit value:
 
@@ -698,7 +705,7 @@ The platform already provides good operational auditability, but there are ident
 - **Secret management gap**: credentials can be stored directly in YAML.
 - **At-rest log sensitivity risk**: logs can contain operational metrics and error details that may be sensitive in aggregate.
 - **Transport/security assumptions**: DB TLS mode and certificate policy are not explicitly documented in this guide.
-- **Retention/governance controls**: explicit retention periods and archival policy for logs and processing tables are not yet documented.
+- **Retention/governance controls**: `rms_risk_ratings_values` now has an enforced 180-day retention for processed rows (`main.py purge-values`); log retention and archival policy are still not documented.
 - **RBAC granularity**: least-privilege DB role split (read source vs write target vs admin migration) is not explicitly enforced in documentation.
 
 #### Optional hardening roadmap
@@ -732,7 +739,7 @@ Routine operations for production on `10.2.60.146` should follow a predictable w
 
 - Validate schedule settings in `config/schedules.yaml` against operational needs.
 - Review table growth and index health for:
-  - `rms_risk_ratings_values`
+  - `rms_risk_ratings_values` (should stay near ~180 days of data; check the latest `purge-values` run)
   - `rms_processed_frauds`
   - `rms_processed_clean_cusdecs`
   - `rms_risk_rating_processing_log`
