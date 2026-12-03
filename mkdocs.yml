@@ -51,6 +51,7 @@ nav:
   - Orchestration:
       - rms-central-command: rms-central-command.md
   - Risk Profiling:
+      - rms-profiles: rms-profiles.md
       - rms-individuals: rms-individuals.md
       - rms-ratings: rms-ratings.md
       - rms-simulator: rms-simulator.md

@@ -18,6 +18,7 @@ SOURCES=(
   "rms-ai-insights:rms-ai-insights"
   "rms-central-command:rms-central-command"
   "rms-individuals:rms-individuals"
+  "rms-profiles:rms-profiles"
   "rms-ratings:rms-ratings"
   "rms-simulator:rms-simulator"
   "rms-suppliers:rms-suppliers"

@@ -18,6 +18,8 @@ in one searchable place.
 
 ## Risk Profiling
 
+- [rms-profiles](rms-profiles.md) — entity behaviour facts (activity, value,
+  diversity, concentration) and the profile lookup API.
 - [rms-individuals](rms-individuals.md) — individual identity and
   risk-continuity layer.
 - [rms-ratings](rms-ratings.md) — risk rating computation for profiling

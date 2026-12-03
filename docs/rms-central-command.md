@@ -17,8 +17,9 @@ It provides:
 - email alerts for failed or partially successful packages;
 - optional daily summary emails;
 - a FastAPI dashboard organized by product groups (ARMS ETL, Simulator,
-  Blue Channel Review) for orchestration monitoring, selectivity-rule
-  simulation, and Blue Channel PCA review;
+  Blue Channel Review, Ordinance Review, List Review) for orchestration monitoring,
+  selectivity-rule simulation, Blue Channel PCA review, Customs Ordinance
+  amendment review, and selectivity list add/remove suggestion review;
 - database endpoint discovery and lightweight TCP reachability checks.
 
 Central command does not import or rewrite the business logic of the services it
@@ -224,6 +225,7 @@ The current registry includes:
 - `rms-vehicle-review`
 - `rms-blue-channel-review`
 - `rms-simulator`
+- `rms-list-review`
 
 Registration makes a service available to packages. It does not automatically
 schedule or execute it.
@@ -281,12 +283,13 @@ Cron expressions use `Asia/Colombo` by default.
 
 | Package | Cron | Schedule | Purpose |
 |---|---|---|---|
-| `live_package` | `0 * * * *` | Hourly | AsyCuDa live declaration sync |
-| `core_package` | `0 8,14,20 * * *` | 08:00, 14:00, 20:00 daily | Core ETL, analytics, suppliers, individuals, ratings, and valuation |
-| `off_peak_package` | `0 22 * * *` | 22:00 daily | Nightly ETL, analytics, revenue extraction, and vehicle annotation |
+| `live_package` | `0 * * * *` | Disabled | AsyCuDa live declaration sync (kept for manual runs) |
+| `core_package` | `0 8-20/2 * * *` | Every 2h 08:00–20:00 | Core ETL, analytics, suppliers, individuals, ratings, and valuation |
+| `off_peak_package` | `0 5 * * *` | 05:00 daily | Seven-day catch-up of core and off-peak ETL/analytics, tax apportion, revenue extraction, and vehicle annotation |
 | `ai_off_peak` | `0 23 * * *` | 23:00 daily | Deterministic and local-LLM vehicle review |
 | `ai_insights_package` | `0 9 * * 2` | Tuesday 09:00 | Weekly revenue AI insights |
 | `blue_channel_review` | `0 8 1 1,4,7,10 *` | 08:00 on 1 Jan/Apr/Jul/Oct | Previous-quarter Blue Channel PCA snapshot and PDFs (no mail) |
+| `list_review_package` | `0 5 * * *` | 05:00 daily | Reconcile selectivity list membership history and evaluate enabled add/remove criteria (suggestions only, after `sel_lists*` ETL and ratings jobs finish) |
 
 The YAML configuration is the authoritative source if this table and the live
 deployment ever differ.
@@ -544,7 +547,13 @@ The dashboard is organized by **product groups** in the top bar, with
 - **Simulator** — Rules & Simulations, Recent Runs, Compare;
 - **Blue Channel Review** — Review (latest PCA snapshot, batch switcher,
   Combined Reports, Combined Cover Letters, Mail All, delete this batch),
-  History (all batches, bulk delete).
+  History (all batches, bulk delete);
+- **Ordinance Review** — side-by-side comparison of the existing Customs
+  Ordinance (Cap. 235) vs the amendment bill, LLM analysis sets, comments,
+  voting, and daily Updated Analysis;
+- **List Review** — Review (selectivity list overview and per-list
+  add/remove suggestions), Criteria (DB-editable SQL rules with preview),
+  Risk Ratings, Fraud Feedback, and eCCR Lookup.
 
 Additional groups can be registered in `src/web/nav.py` without rewriting the
 base layout.
@@ -558,6 +567,204 @@ confirmation dialog. Tick **Test Email** to send only to the address in
 sends mail. Processed batches can be opened from Review or History and deleted
 (snapshot rows plus `output/<run_id>/` PDFs) with Full access; interrupted
 batches that remain marked `running` can be deleted.
+
+### Ordinance Review
+
+The Ordinance Review tab compares section-by-section text from the existing
+Customs Ordinance against the amendment bill, with word-level highlighting
+(removed / added / amended), multiple LLM analysis sets (e.g. general,
+customs-officer perspective), user comments anchored to sections or highlighted
+spans, and an **Updated Analysis** panel that incorporates reviewer feedback.
+
+**Data import**
+
+```bash
+psql -h "$RMDB_HOST" -U "$RMDB_USER" -d "$RMDB_DATABASE" \
+  -f deployment/ordinance_review.sql
+
+python src/main.py import-ordinance --bundle /path/to/ordinance_review.json
+```
+
+Re-importing the bundle upserts sections and analysis; comments and votes are
+preserved.
+
+**Comments and voting**
+
+- **Full** access on the Ordinance Review tab is required to post comments.
+- **View** access is sufficient to upvote or downvote comments (one vote per
+  user per comment; click the active arrow again to clear).
+- Use **Comment guidelines** (button above the comment form) for wording tips.
+- Only comments with a **non-negative vote score** (up − down ≥ 0; no votes
+  counts as zero) are eligible for Updated Analysis generation.
+
+**Updated Analysis**
+
+The original imported LLM analysis is never modified. A separate Updated
+Analysis is generated per section and per analysis set, stored in
+`ordinance_analysis_updates`, and shown below the comments panel. Comments
+incorporated into the latest update display an **Accounted — Thank You** badge.
+
+Automatic regeneration runs at the start of each day (midnight in
+`RMS_CC_TZ`, default Asia/Colombo) when the dashboard runs with
+`serve --with-scheduler` (the production systemd unit). Configure:
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `ORD_LLM_API_KEY` | — | Cline Pass API key (required for updates) |
+| `ORD_LLM_BASE_URL` | `https://api.cline.bot/api/v1` | OpenAI-compatible gateway |
+| `ORD_LLM_MODEL` | `anthropic/claude-sonnet-4.6` | Model slug |
+| `ORD_UPDATE_ENABLED` | `true` | Enable/disable the daily job |
+| `ORD_UPDATE_CRON` | `0 0 * * *` | Cron expression for the update sweep |
+
+Manual regeneration:
+
+```bash
+# All sections/sets with eligible comments
+python src/main.py update-ordinance-analysis
+
+# One section, force even if comment set unchanged
+python src/main.py update-ordinance-analysis --section 49 --set general --force
+```
+
+Administrators can also click **Regenerate now** on the Updated Analysis panel.
+
+**Final Notes**
+
+Below Updated Analysis, reviewers with **Full** access can record final
+recommendations for how the original ordinance section should change. Each row
+is stored in `ordinance_final_notes` with:
+
+| Field | Shown in UI | Notes |
+|-------|-------------|-------|
+| Chapter | No | Cap. 235 (`235`) by default |
+| Index | Yes | Auto-incremented per section |
+| Key Point | Yes | Free-text recommendation |
+| Type of Change | Yes | `Amend`, `Add`, `Remove`, or `Improve` |
+| Timestamp | Yes | Created time |
+
+Notes are scoped to the currently selected section. Full-access users can add
+or delete rows; View access can read them.
+
+**Draft Section**
+
+Below Final Notes, Full-access users can click **Generate draft from Final
+Notes**. The LLM rewrites the original ordinance section using only:
+
+- the current section’s original ordinance text (baseline),
+- Final Notes for that section (Amend / Add / Remove / Improve),
+- related sections mentioned in the original text or Final Notes (context only).
+
+It does **not** use the amendment-bill text or Analysis panels unless a Final
+Note requires it. Each generation is stored in `ordinance_draft_sections`
+(versioned); prior drafts remain selectable. Requires `ORD_LLM_API_KEY` (same
+gateway as Updated Analysis).
+
+**Reports**
+
+Below Draft Section, Full-access users can click **Generate Reports** to build
+two printable, colour- and number-coded PDFs for the current section (stored in
+`ordinance_section_reports` and under `output/ordinance_reports/`):
+
+| Tab | Content |
+|-----|---------|
+| **New Draft Report** | What changed between the original ordinance text and the Draft Section, and why (from Final Notes). Markers `[[n]]` use Amend / Add / Remove / Improve colours. |
+| **Proposal Discussion** | Each material point in Amendment / New text, compared to comments and the Draft Section, classified as **Accepted**, **Rejected**, **Partially accepted / rejected**, or **Unaddressed**, with the same numbered colour coding. |
+
+On-screen previews mirror the PDF markers. Use **Open PDF** to print. Requires
+Final Notes, a Draft Section, and `ORD_LLM_API_KEY`.
+
+**Ask**
+
+Below Reports, Full-access users can ask a question about the current section.
+The question is sent to the LLM together with that section’s existing text,
+amendment/new text, and the latest Draft Section (if one exists). The reply is
+shown in the panel and stored in `ordinance_section_queries`. Requires
+`ORD_LLM_API_KEY`.
+
+**Full PDF export**
+
+Exports every non-`UNCHANGED` section into one print-ready PDF with existing
+text, amendment/new text, original analysis, comments (with vote scores), and
+the latest Updated Analysis for the selected analysis set.
+
+```bash
+# Default set "general" -> output/ordinance_review_general_YYYYMMDD.pdf
+python src/main.py export-ordinance-pdf
+
+python src/main.py export-ordinance-pdf --set officer --out /tmp/ord.pdf
+```
+
+On the Ordinance Review tab, use **Download full PDF** (uses the currently
+selected analysis set). Requires **View** access on `ord_review`.
+
+### List Review
+
+The List Review group reviews Sri Lanka Customs selectivity lists —
+consignee (`CMP`), declarant (`DEC`), country of origin (`CTY`), and HS code
+(`TAR`) values held in `rmdb_schema.sel_lists` / `sel_lists_cmp` / `_dec` /
+`_cty` / `_tar`. It **only suggests** additions and removals; it never writes
+to those source tables. Suggestions and a membership history ledger are
+produced by the standalone `rms-list-review` service and stored in a
+dedicated `list_schema` (same `rmdb` database).
+
+**Tabs**
+
+- **Review** (`/list-review`) — overview of every selectivity list with
+  member counts per value type, pending suggestion counts, and last-run
+  status; a **Run all now** button triggers an on-demand full review.
+  Selecting a list opens its detail page: current members (with
+  `date_added`), pending ADD/REMOVE suggestions with the supporting data that
+  produced them (risk scores, penalty/AE counts, etc.), dismiss/acknowledge
+  actions, historical run log, and a **Run this list now** button.
+- **Criteria** (`/list-review/criteria`) — CRUD for the SQL rules that
+  generate suggestions. Each criterion targets one `(instance_id, value_type,
+  action_type)` and can be a single query or several staged statements
+  (earlier stages may build temp tables; the final stage must return a `cod`
+  column plus optional `nam`/context columns). A **Preview** action runs the
+  current, unsaved SQL against a read-only role and shows result rows without
+  persisting anything, so authors can validate a rule before enabling it.
+- **Risk Ratings** (`/list-review/risk-ratings`) — search/filter
+  `rmdb_schema.rms_risk_ratings` by risk type and entity.
+- **Fraud Feedback** (`/list-review/fraud-feedback`) — counts and sums of
+  `ins_frd_tab` Penalty/AE feedback for a user-selected date range, grouped by
+  declarant, consignee, country of origin, or HS code.
+- **eCCR Lookup** (`/list-review/eccr`) — search eCCR suspect/case/recovery
+  records by consignee or declarant TIN.
+
+**Safety model for criteria SQL**
+
+Criteria are authored by dashboard users, not developers, so both the
+dashboard's Preview endpoint and the `rms-list-review` scheduled runner apply
+the same defense-in-depth:
+
+1. Execution uses a dedicated **read-only** Postgres role
+   (`list_review_reader`, `GRANT SELECT` only).
+2. A static keyword denylist rejects `INSERT`/`UPDATE`/`DELETE`/`DROP`/
+   `ALTER`/`TRUNCATE`/`GRANT`/`COPY`/`CALL` before any stage runs.
+3. All stages run inside one transaction that is **always rolled back**,
+   even on success.
+4. A `statement_timeout` bounds runaway queries.
+
+**Scheduling**
+
+`rms-list-review` runs nightly via the `list_review_package` package (see
+Packages above), after the `sel_lists*` ETL and ratings jobs finish. The
+per-list **Run this list now** button invokes
+`rms-list-review main.py run --trigger manual --list <instance_id>` as a
+background subprocess and polls its status, following the same pattern as
+Blue Channel Review's background jobs. Manual runs are recorded in
+`list_schema.list_review_runs`, kept separate from the ETL orchestration
+history in `orchestrator_schema`.
+
+Configure (central-command `.env`):
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `RMS_CC_RMS_LIST_REVIEW_ROOT` | `../rms-list-review` | Path to the `rms-list-review` service root |
+| `RMDB_READONLY_USER` / `RMDB_READONLY_PASSWORD` | — | Credentials for the `list_review_reader` role used by the criteria Preview endpoint |
+
+See `rms-list-review`'s own `docs/documentation.md` for schema DDL, the
+reconciliation/suggestion engine, and CLI reference.
 
 The dashboard provides (ARMS ETL):
 
@@ -656,6 +863,31 @@ ssh -L 8800:127.0.0.1:8800 user@10.2.60.146
 ```
 
 Then open `http://127.0.0.1:8800` locally.
+
+### Risk Profiles & Signals
+
+The dashboard includes a **Risk Profiles** group backed by the
+`profiles_schema` functions shipped by `rms-profiles`:
+
+- `/profiles` — as-of summary by rule, recent signal runs, highest-point
+  signals, and entity/declaration lookups that render the profile plus fired
+  rules with evidence.
+- `/profiles/rules` — current (or all) rule versions, scope, severity, points,
+  enabled state and spec JSON.
+- `/api/profiles/{type}/{id}?as_of=YYYY-MM-DD` — profile + signals JSON.
+- `/api/profiles/cusdec/{instanceid}?as_of=YYYY-MM-DD` — declaration pack +
+  signals JSON.
+- `/api/profiles/signals/summary?as_of=YYYY-MM-DD` and
+  `/api/profiles/rules` — summary and rule catalogue.
+
+Access uses the `profiles` and `profiles_rules` permissions in the same matrix
+as the other tabs. If `profiles_schema` is absent the pages render a clear
+message instead of a stack trace. Grant the dashboard database role `USAGE` on
+`profiles_schema`, `SELECT` on its tables and `EXECUTE` on its functions (see
+`rms-profiles/deployment/profiles_reader_grants.sql`).
+
+Smoke-tested with the pinned FastAPI 0.115.6: both pages and all JSON endpoints
+return 200 against a live RMDB with a populated profile snapshot.
 
 ## 10. Email Notifications
 
@@ -1133,6 +1365,10 @@ When adding or changing a package:
   tab access as execution access.
 - Treat dashboard access as execution access when a user has **Full** on
   Overview, Simulator, or Blue Channel Review tabs.
+- Treat **Full** access on the List Review Criteria tab as the ability to run
+  arbitrary read-only SQL against `rmdb_schema`/`analytics_schema`; grant it
+  only to trusted authors, and rely on the `list_review_reader` role plus
+  transaction rollback as defense-in-depth, not as a substitute for RBAC.
 - Run systemd under a dedicated non-root account.
 - Grant only the file and database permissions required by the child services.
 - Retained output can contain business data or error context; restrict access to
@@ -1156,6 +1392,9 @@ When adding or changing a package:
 - Run-history retention and cleanup are not automated.
 - Interrupted runs can remain marked `running`.
 - Scheduling state is in memory rather than persisted as APScheduler job data.
+- List Review criteria previews and manual "Run now" triggers are best-effort
+  read-only guardrails (denylist + rollback + read-only role), not a sandboxed
+  SQL engine; they assume criteria authors are trusted dashboard users.
 
 These limitations do not prevent normal single-host operation, but they should
 guide access controls, operator procedures, and future enhancements.
